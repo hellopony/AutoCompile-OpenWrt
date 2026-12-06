@@ -25,12 +25,6 @@ on:
         default: false
   schedule:
     - cron: 0 17 * * 2,5
-  # TEMPORARY: push trigger used only for the one-time P0 guard test.
-  push:
-    branches:
-      - main
-    paths:
-      - '.github/workflows/build-openwrt_1900ACv2.yml'
 
 env:
   REPO_URL: https://github.com/coolsnowwolf/lede
@@ -45,7 +39,7 @@ env:
   UPLOAD_WETRANSFER: false
   UPLOAD_RELEASE: true
   TZ: Asia/Shanghai
-  TEST_RELEASE_GUARD: ${{ inputs.test_release_guard == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[TEST-RELEASE-GUARD]')) }}
+  TEST_RELEASE_GUARD: ${{ inputs.test_release_guard == true }}
 
 jobs:
   build:

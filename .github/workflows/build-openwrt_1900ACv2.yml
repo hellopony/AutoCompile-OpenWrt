@@ -115,6 +115,20 @@ jobs:
     - name: Update feeds
       run: cd openwrt && ./scripts/feeds update -a
 
+    - name: Remove duplicate Open App Filter package
+      run: |
+        cd openwrt
+        # Keep the maintained destan19 feed; remove the stale duplicate from packages.
+        test -f feeds/openappfilter/oaf/Makefile
+        test -f feeds/openappfilter/open-app-filter/Makefile
+        test -f feeds/openappfilter/luci-app-oaf/Makefile
+        if [ -d feeds/packages/net/open-app-filter ]; then
+          echo "Removing duplicate legacy Open App Filter package from feeds/packages"
+          rm -rf feeds/packages/net/open-app-filter
+        else
+          echo "No duplicate Open App Filter package found in feeds/packages"
+        fi
+
     - name: Install feeds
       run: cd openwrt && ./scripts/feeds install -a
 

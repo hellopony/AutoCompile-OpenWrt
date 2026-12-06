@@ -18,19 +18,8 @@ on:
         description: 'SSH connection to Actions'
         required: false
         default: 'false'
-      test_release_guard:
-        description: 'TEST ONLY: simulate a build failure without compiling'
-        required: false
-        type: boolean
-        default: false
   schedule:
     - cron: 0 5 * * 2,5
-  # TEMPORARY: push trigger used only for the one-time P0 guard test.
-  push:
-    branches:
-      - main
-    paths:
-      - '.github/workflows/build-openwrt.yml'
 
 env:
   REPO_URL: https://github.com/coolsnowwolf/lede
@@ -45,7 +34,6 @@ env:
   UPLOAD_WETRANSFER: false
   UPLOAD_RELEASE: true
   TZ: Asia/Shanghai
-  TEST_RELEASE_GUARD: ${{ inputs.test_release_guard == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[TEST-RELEASE-GUARD]')) }}
 
 jobs:
   build:
@@ -56,7 +44,6 @@ jobs:
       uses: actions/checkout@main
 
     - name: Free Disk Space
-      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       uses: jlumbroso/free-disk-space@main
       with:
         # this might remove tools that are actually needed,
@@ -71,7 +58,6 @@ jobs:
         swap-storage: true
       
     - name: Checking Server Configuration
-      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       run: |
         echo "警告⚠"
         echo "分配的服务器性能有限，若选择的插件过多，务必注意CPU性能！"
@@ -89,7 +75,6 @@ jobs:
         df -Th
     
     - name: Initialization environment
-      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       env:
         DEBIAN_FRONTEND: noninteractive
       run: |
@@ -125,7 +110,6 @@ jobs:
         sudo chown $USER:$GROUPS /workdir
 
     - name: Clone source code
-      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       working-directory: /workdir
       run: |
         df -hT $PWD
@@ -133,7 +117,6 @@ jobs:
         ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
 
     - name: Load custom feeds
-      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       run: |
         [ -e $FEEDS_CONF ] && mv $FEEDS_CONF openwrt/feeds.conf.default
         chmod +x $DIY_P1_SH
@@ -141,15 +124,12 @@ jobs:
         $GITHUB_WORKSPACE/$DIY_P1_SH
 
     - name: Update feeds
-      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       run: cd openwrt && ./scripts/feeds update -a
 
     - name: Install feeds
-      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       run: cd openwrt && ./scripts/feeds install -a
 
     - name: Load custom configuration
-      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       run: |
         [ -e files ] && mv files openwrt/files
         [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
@@ -159,13 +139,12 @@ jobs:
 
     - name: SSH connection to Actions
       uses: P3TERX/ssh2actions@v1.0.0
-      if: ${{ env.TEST_RELEASE_GUARD != 'true' && ((github.event.inputs.ssh == 'true' && github.event.inputs.ssh != 'false') || contains(github.event.action, 'ssh')) }}
+      if: (github.event.inputs.ssh == 'true' && github.event.inputs.ssh  != 'false') || contains(github.event.action, 'ssh')
       env:
         TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
 
     - name: Download package
-      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       id: package
       run: |
         cd openwrt
@@ -176,13 +155,7 @@ jobs:
 
     - name: Compile the firmware
       id: compile
-      if: ${{ env.TEST_RELEASE_GUARD == 'true' || success() }}
       run: |
-        if [[ "$TEST_RELEASE_GUARD" == "true" ]]; then
-          echo "::notice title=TEST MODE::P0 release-guard test only; actual firmware compilation is intentionally skipped."
-          echo "::error title=Simulated build failure::TEST MODE: simulated compilation failure. No make command was executed."
-          exit 1
-        fi
         cd openwrt
         echo -e "$(nproc) thread compile"
         make -j$(nproc) || make -j1 || make -j1 V=s

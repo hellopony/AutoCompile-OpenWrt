@@ -18,8 +18,19 @@ on:
         description: 'SSH connection to Actions'
         required: false
         default: 'false'
+      test_release_guard:
+        description: 'TEST ONLY: simulate a build failure without compiling'
+        required: false
+        type: boolean
+        default: false
   schedule:
     - cron: 0 5 * * 3,0
+  # TEMPORARY: push trigger used only for the one-time P0 guard test.
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/build-R4SE.yml'
 
 env:
   REPO_URL: https://github.com/coolsnowwolf/lede
@@ -34,6 +45,7 @@ env:
   UPLOAD_WETRANSFER: false
   UPLOAD_RELEASE: true
   TZ: Asia/Shanghai
+  TEST_RELEASE_GUARD: ${{ inputs.test_release_guard == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[TEST-RELEASE-GUARD]')) }}
 
 jobs:
   build:
@@ -41,6 +53,7 @@ jobs:
 
     steps:
     - name: Before freeing up disk space
+      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       run: |
         echo "Currently disk space before freeing up"
         echo "=============================================================================="
@@ -54,6 +67,7 @@ jobs:
 
       
     - name: Free Disk Space
+      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       uses: jlumbroso/free-disk-space@main
       with:
         # this might remove tools that are actually needed,
@@ -69,6 +83,7 @@ jobs:
 
         
     - name: Checking Server Configuration
+      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       run: |
         echo "警告⚠"
         echo "分配的服务器性能有限，若选择的插件过多，务必注意CPU性能！"
@@ -87,6 +102,7 @@ jobs:
 
 
     - name: Select workdir (prefer /mnt when split disk)
+      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       shell: bash
       run: |
         set -euo pipefail
@@ -119,6 +135,7 @@ jobs:
 
 
     - name: Initialization environment
+      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       env:
         DEBIAN_FRONTEND: noninteractive
       run: |
@@ -142,6 +159,7 @@ jobs:
 
 
     - name: Clone source code
+      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       working-directory: ./
       run: |
         cd "$WORKDIR"
@@ -149,6 +167,7 @@ jobs:
         git clone --depth=1 $REPO_URL -b $REPO_BRANCH openwrt
 
     - name: Load custom feeds
+      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       run: |
            cd "$WORKDIR"
            if [ -e "$WORKDIR/$FEEDS_CONF" ]; then
@@ -160,12 +179,15 @@ jobs:
            "$WORKDIR/$DIY_P1_SH"
 
     - name: Update feeds
+      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       run: cd "$WORKDIR/openwrt" && ./scripts/feeds update -a
 
     - name: Install feeds
+      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       run: cd "$WORKDIR/openwrt" && ./scripts/feeds install -a
 
     - name: Load custom configuration
+      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       run: |
            cd "$WORKDIR"
            [ -e "$WORKDIR/files" ] && mv "$WORKDIR/files" "$WORKDIR/openwrt/files"
@@ -177,12 +199,13 @@ jobs:
 
     - name: SSH connection to Actions
       uses: P3TERX/ssh2actions@v1.0.0
-      if: (github.event.inputs.ssh == 'true' && github.event.inputs.ssh  != 'false') || contains(github.event.action, 'ssh')
+      if: ${{ env.TEST_RELEASE_GUARD != 'true' && ((github.event.inputs.ssh == 'true' && github.event.inputs.ssh != 'false') || contains(github.event.action, 'ssh')) }}
       env:
         TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
 
     - name: Download package
+      if: ${{ env.TEST_RELEASE_GUARD != 'true' }}
       id: package
       run: |
         cd "$WORKDIR/openwrt"
@@ -193,7 +216,13 @@ jobs:
 
     - name: Compile the firmware
       id: compile
+      if: ${{ env.TEST_RELEASE_GUARD == 'true' || success() }}
       run: |
+        if [[ "$TEST_RELEASE_GUARD" == "true" ]]; then
+          echo "::notice title=TEST MODE::P0 release-guard test only; actual firmware compilation is intentionally skipped."
+          echo "::error title=Simulated build failure::TEST MODE: simulated compilation failure. No make command was executed."
+          exit 1
+        fi
         cd "$WORKDIR/openwrt"
         echo -e "$(nproc) thread compile"
         #make -j2 V=s

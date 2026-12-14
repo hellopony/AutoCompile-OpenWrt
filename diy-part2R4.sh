@@ -66,5 +66,26 @@ for pkg in fttr fttr-zte-mesh luci-app-fttr luci-app-fttr-setup; do
     fi
 done
 
+# Keep the Shairport Sync backend as the sole owner of the service files.
+# APK rejects the duplicate copies shipped by the LuCI frontend.
+echo "===== Fix AirPlay2 APK file conflicts ====="
+airplay_luci="feeds/luci/applications/luci-app-airplay2"
+airplay_backend="feeds/packages/sound/shairport-sync"
+for entry in config init.d; do
+    case "$entry" in
+        config) owner_file="$airplay_backend/files/shairport-sync.config" ;;
+        init.d) owner_file="$airplay_backend/files/shairport-sync.init" ;;
+    esac
+    duplicate="$airplay_luci/root/etc/$entry/shairport-sync"
+    if [ -e "$duplicate" ] || [ -L "$duplicate" ]; then
+        if [ ! -f "$airplay_backend/Makefile" ] || [ ! -f "$owner_file" ]; then
+            echo "ERROR: Cannot verify backend owner for $duplicate; refusing to remove it."
+            exit 1
+        fi
+        rm -f -- "$duplicate" || exit 1
+        echo "Removed duplicate LuCI file: $duplicate"
+    fi
+done
+
 # Discard generated package metadata so defconfig scans the filtered tree.
 rm -rf -- tmp || exit 1

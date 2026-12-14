@@ -177,6 +177,15 @@ jobs:
       if: (!cancelled())
       run: df -hT
 
+    - name: Upload build failure diagnostics
+      if: failure() && !cancelled()
+      uses: actions/upload-artifact@main
+      with:
+        name: ACv2-build-failure-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ github.workspace }}/build-diagnostics
+        retention-days: 14
+        if-no-files-found: ignore
+
     - name: Upload bin directory
       uses: actions/upload-artifact@main
       if: success() && steps.compile.outcome == 'success' && steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'

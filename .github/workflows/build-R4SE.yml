@@ -186,8 +186,46 @@ jobs:
       id: package
       run: |
         cd "$WORKDIR/openwrt"
-        make defconfig
-        make download -j8
+        set -o pipefail
+        diagnostics="$GITHUB_WORKSPACE/build-diagnostics"
+        mkdir -p "$diagnostics"
+        {
+          echo "LEDE source:"
+          git log -1 --format='%H %cI %s'
+          echo "Feed revisions:"
+          for feed in feeds/*; do
+            if [ -d "$feed/.git" ] || [ -f "$feed/.git" ]; then
+              printf '%s: ' "$feed"
+              git -C "$feed" log -1 --format='%H %cI %s'
+            fi
+          done
+        } | tee "$diagnostics/source-revisions.log"
+
+        make defconfig 2>&1 | tee "$diagnostics/defconfig.log"
+        if grep -qi 'recursive dependency detected' "$diagnostics/defconfig.log"; then
+          echo "::error::Kconfig recursive dependency detected; stopping before compilation."
+          exit 1
+        fi
+
+        # Check the resolved configuration, not just the input .config.
+        grep -E '^(CONFIG_USE_APK|CONFIG_PACKAGE_apk-openssl|CONFIG_PACKAGE_apk-mbedtls|CONFIG_PACKAGE_opkg|CONFIG_PACKAGE_luci-app-package-manager|CONFIG_PACKAGE_luci-app-opkg)=|^# CONFIG_PACKAGE_opkg is not set' .config \
+          | tee "$diagnostics/package-manager.log"
+        for symbol in CONFIG_USE_APK CONFIG_PACKAGE_apk-openssl CONFIG_PACKAGE_luci-app-package-manager; do
+          if ! grep -qx "$symbol=y" .config; then
+            echo "::error::Required APK configuration missing: $symbol=y"
+            exit 1
+          fi
+        done
+        if grep -Eq '^CONFIG_PACKAGE_(opkg|apk-mbedtls)=[ym]$' .config; then
+          echo "::error::Unexpected OPKG or second APK implementation selected."
+          exit 1
+        fi
+        if grep -Eq '^CONFIG_PACKAGE_(openwrt-fttr|fttr-zte-mesh|luci-app-fttr|luci-app-fttr-setup)=[ym]$' .config; then
+          echo "::error::FTTR package unexpectedly selected for R4SE."
+          exit 1
+        fi
+
+        make download -j8 2>&1 | tee "$diagnostics/download.log"
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;
 
@@ -196,8 +234,13 @@ jobs:
       run: |
         cd "$WORKDIR/openwrt"
         echo -e "$(nproc) thread compile"
-        #make -j2 V=s
-        make -j$(nproc)
+        set -o pipefail
+        diagnostics="$GITHUB_WORKSPACE/build-diagnostics"
+        mkdir -p "$diagnostics"
+        if ! make -j"$(nproc)" 2>&1 | tee "$diagnostics/compile-parallel.log"; then
+          echo "::warning::Parallel compilation failed; retrying with single-thread verbose output."
+          make -j1 V=s 2>&1 | tee "$diagnostics/compile-verbose.log"
+        fi
         echo "status=success" >> $GITHUB_OUTPUT
         grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=$(cat DEVICE_NAME)" >> $GITHUB_ENV
@@ -206,6 +249,15 @@ jobs:
     - name: Check space usage
       if: (!cancelled())
       run: df -hT
+
+    - name: Upload build failure diagnostics
+      if: failure() && !cancelled()
+      uses: actions/upload-artifact@main
+      with:
+        name: R4SE-build-failure-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ github.workspace }}/build-diagnostics
+        retention-days: 14
+        if-no-files-found: ignore
 
     - name: Upload bin directory
       uses: actions/upload-artifact@main

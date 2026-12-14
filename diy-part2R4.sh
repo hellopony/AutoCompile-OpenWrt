@@ -53,3 +53,18 @@ test -f package/feeds/openappfilter/open-app-filter/Makefile || {
 
 grep -E '^PKG_NAME|^PKG_VERSION' \
     package/feeds/openappfilter/open-app-filter/Makefile || true
+
+# R4SE is a Rockchip Ethernet router, not an FTTR/PON controller.
+# Unlink only the unused FTTR packages from the generated package tree.
+# A disabled package can still participate in Kconfig dependency cycles.
+echo "===== Exclude FTTR packages for R4SE ====="
+for pkg in fttr fttr-zte-mesh luci-app-fttr luci-app-fttr-setup; do
+    path="package/feeds/packages/$pkg"
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        echo "Removing FTTR package entry: $path"
+        rm -rf -- "$path" || exit 1
+    fi
+done
+
+# Discard generated package metadata so defconfig scans the filtered tree.
+rm -rf -- tmp || exit 1

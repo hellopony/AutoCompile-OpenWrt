@@ -161,8 +161,13 @@ jobs:
       run: |
         cd openwrt
         echo -e "$(nproc) thread compile"
-        make -j$(nproc) || make -j1 || make -j1 V=s
-        #make -j1 V=s
+        set -o pipefail
+        diagnostics="$GITHUB_WORKSPACE/build-diagnostics"
+        mkdir -p "$diagnostics"
+        if ! make -j"$(nproc)" 2>&1 | tee "$diagnostics/compile-parallel.log"; then
+          echo "::warning::Parallel compilation failed; retrying with single-thread verbose output."
+          make -j1 V=s 2>&1 | tee "$diagnostics/compile-verbose.log"
+        fi
         echo "status=success" >> $GITHUB_OUTPUT
         grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=$(cat DEVICE_NAME)" >> $GITHUB_ENV

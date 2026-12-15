@@ -225,7 +225,19 @@ jobs:
           exit 1
         fi
 
-        make download -j8 2>&1 | tee "$diagnostics/download.log"
+        if timeout --kill-after=30s 30m make download -j8 V=s 2>&1 | tee "$diagnostics/download.log"; then
+          echo "Parallel package download completed."
+        else
+          download_status=$?
+          echo "::warning::Parallel package download failed or timed out (exit $download_status); retrying with single-thread verbose output."
+          if timeout --kill-after=30s 30m make download -j1 V=s 2>&1 | tee "$diagnostics/download-verbose.log"; then
+            echo "Single-thread package download completed."
+          else
+            download_status=$?
+            echo "::error::Single-thread package download failed or timed out (exit $download_status)."
+            exit "$download_status"
+          fi
+        fi
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;
 

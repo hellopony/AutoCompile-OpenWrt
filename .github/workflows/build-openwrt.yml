@@ -48,7 +48,7 @@ jobs:
       with:
         # this might remove tools that are actually needed,
         # if set to "true" but frees about 6 GB
-        tool-cache: true
+        preinstalled-runtimes: true
         # all of these default to true, but feel free to set to
         # "false" if necessary for your workflow
         android: true
@@ -242,7 +242,7 @@ jobs:
 
     - name: Upload firmware to release
       id: release
-      uses: softprops/action-gh-release@v1
+      uses: softprops/action-gh-release@v3
       if: success() && steps.compile.outcome == 'success' && steps.compile.outputs.status == 'success' && steps.organize.outputs.status == 'success' && steps.tag.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true'
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -259,7 +259,7 @@ jobs:
         keep_minimum_runs: 168
 
     - name: Remove old Releases
-      uses: dev-drprasad/delete-older-releases@v0.3.4
+      uses: hellopony/delete-older-releases@master
       if: success() && steps.compile.outcome == 'success' && steps.compile.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true' && steps.release.outcome == 'success'
       with:
         keep_latest: 168

@@ -223,7 +223,12 @@ jobs:
               deps=[v.strip() for v in control.get('Depends','').split(',') if v.strip()]
               require(deps and all(d in PERMITTED for d in deps),'New or constrained dependency: '+str(deps))
               require(not any(control.get(k) for k in ('Conflicts','Replaces','Provides')),'Unexpected replacement')
-              allowed={U:{FILES[U],'etc/config/uhttpd','etc/init.d/uhttpd'},M:{FILES[M],'etc/uci-defaults/00_uhttpd_ubus'}}
+              # LEDE generates this sysupgrade list for the certificate and key created on the device.
+              keep='lib/upgrade/keep.d/uhttpd'
+              if name==U:
+                  require(data.get(keep)==b'/etc/uhttpd.crt\n/etc/uhttpd.key\n',
+                          'Missing or unexpected uhttpd sysupgrade keep list')
+              allowed={U:{FILES[U],'etc/config/uhttpd','etc/init.d/uhttpd',keep},M:{FILES[M],'etc/uci-defaults/00_uhttpd_ubus'}}
               require(FILES[name] in data and set(data)<=allowed[name], 'Unexpected payload '+str(list(data)))
               require(all(isinstance(x,bytes) for x in data.values()),'Unexpected candidate symlink')
               require(('uhttpd' in deps and 'libubus20220601' in deps) if name==M else 'libubox20220927' in deps,

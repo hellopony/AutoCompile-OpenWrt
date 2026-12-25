@@ -144,7 +144,9 @@ jobs:
           fi
           jobs=$(nproc)
           if (( jobs > 4 )); then jobs=4; fi
-          for target in tools/install toolchain/install package/libs/toolchain/compile \
+          for target in tools/install toolchain/install \
+              target/linux/compile \
+              package/libs/toolchain/compile \
               package/libs/ustream-ssl/compile package/system/ubus/compile "$dir/compile"; do
             phase "make $target"
             if ! make -j"$jobs" "$target" V=s; then

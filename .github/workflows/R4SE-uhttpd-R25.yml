@@ -1,0 +1,422 @@
+# NanoPi R4SE · LEDE R25.8.8 / r0-02e01b92 · rockchip/armv8 · opkg
+# 手动运行。仅在托管 runner 内构建依赖和两个候选包，使用 QEMU 做本机回环检查。
+# 不连接路由器，不安装或发布固件。R25 与 R23 的 IPK 同名，必须分目录存放。
+# GHSA-788h-w5m4-j5xv · https://github.com/openwrt/uhttpd/security/advisories/GHSA-788h-w5m4-j5xv
+name: R4SE uHTTPd R25.8.8 - compile and check only
+"on":
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:22.04
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Prepare isolated build environment
+        run: |
+          set -Eeuo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get -o Acquire::Retries=3 update
+          apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            ca-certificates passwd util-linux file git curl wget rsync gawk bash perl \
+            build-essential gcc-multilib g++-multilib binutils autoconf automake autopoint \
+            bison bzip2 ccache cmake cpio device-tree-compiler flex gettext gperf help2man \
+            intltool libelf-dev libglib2.0-dev libncurses5-dev libncursesw5-dev libreadline-dev \
+            libssl-dev libtool libtool-bin libxml2-utils libzstd-dev ninja-build patch pkg-config \
+            python3 python3-distutils python3-setuptools python3-pyelftools python3-dev \
+            python-is-python3 swig texinfo unzip xsltproc xz-utils zlib1g-dev zstd \
+            qemu-user openssl time debianutils python3-venv libyaml-dev libgmp-dev libmpc-dev libmpfr-dev
+          useradd -m -s /bin/bash builder
+          install -d -o builder -g builder /home/builder/checks
+
+      - name: Create build and verification scripts
+        run: |
+          set -Eeuo pipefail
+          cat > /home/builder/build.sh <<'R4SE_BUILD'
+          #!/usr/bin/env bash
+          set -Eeuo pipefail
+          export LC_ALL=C TZ=UTC GIT_TERMINAL_PROMPT=0
+          umask 022
+          cd "$HOME"
+          mkdir -p checks
+          report="$HOME/checks"
+          exec > >(tee "$HOME/build.log") 2>&1
+          phase() { printf '%s\n' "$1" | tee "$report/last-step.txt"; }
+          trap 'rc=$?; printf "Failure %s at line %s\n" "$rc" "$LINENO"; exit "$rc"' ERR
+
+          phase "Resolve LEDE R25.8.8 and uHTTPd source revisions"
+          BASE=02e01b92d35077a7ad48fb7a648f4389c7b5224d
+          FIX=93b05e0b65d91c23c5aa8fdde378df1f174ec71d
+          fetch_commit() {
+            local repo=$1 url=$2 commit=$3 attempt
+            git init -q "$repo"
+            for attempt in 1 2 3; do
+              if git -C "$repo" fetch -q --no-tags --depth=1 "$url" "$commit"; then
+                test "$(git -C "$repo" rev-parse FETCH_HEAD)" = "$commit"
+                return
+              fi
+              sleep "$((attempt*5))"
+            done
+            return 1
+          }
+          fetch_commit lede https://github.com/coolsnowwolf/lede.git "$BASE"
+          cd lede
+          git checkout -q --detach "$BASE"
+          test "$(git rev-parse HEAD)" = "$BASE"
+          test "$(git log -1 --format=%ct)" = 1755666503
+          git log -1 --format='%H %ct %s' > "$report/LEDE.txt"
+          phase "Check R25 recipes and fetch fixed upstream"
+          dir=package/network/services/uhttpd
+          cp "$dir/Makefile" "$report/Makefile.orig"
+          grep -Eq '^PKG_SOURCE_VERSION[[:space:]]*:?=[[:space:]]*23977554' "$dir/Makefile"
+          grep -Eq '^PKG_SOURCE_VERSION[[:space:]]*:?=[[:space:]]*eb9bcb64' package/libs/libubox/Makefile
+          grep -Eq '^PKG_SOURCE_VERSION[[:space:]]*:?=[[:space:]]*252a9b0c' package/system/ubus/Makefile
+          grep -Eq '^PKG_SOURCE_VERSION[[:space:]]*:?=[[:space:]]*9217ab46' package/libs/ustream-ssl/Makefile
+          grep -Eq '^PKG_VERSION[[:space:]]*:?=[[:space:]]*1\.2\.5[[:space:]]*$' toolchain/musl/common.mk
+          grep -Eq '^PKG_VERSION[[:space:]]*:?=[[:space:]]*0\.17[[:space:]]*$' package/libs/libjson-c/Makefile
+          grep -Eq '^PKG_VERSION[[:space:]]*:?=[[:space:]]*3\.5\.2[[:space:]]*$' package/libs/openssl/Makefile
+          grep -Eq '^LINUX_VERSION-6\.12[[:space:]]*=[[:space:]]*\.42[[:space:]]*$' include/kernel-6.12
+          grep -q 'friendlyarm_nanopi-r4se' target/linux/rockchip/image/armv8.mk
+          fetch_commit "$HOME/upstream" https://github.com/openwrt/uhttpd.git "$FIX"
+          git -C "$HOME/upstream" log -1 --format='%H %ct %s' FETCH_HEAD > "$report/uhttpd.txt"
+          # Keep the old packaging, init script, config format and target. Change only the daemon source.
+          # Archive the exact Git object and verify the same tarball after compilation.
+          mkdir -p dl
+          ver=2026-11-05-93b05e0b
+          archive=dl/uhttpd-$ver.tar.xz
+          git -C "$HOME/upstream" archive --format=tar --prefix="uhttpd-$ver/" "$FIX" | xz -T1 -6 > "$archive"
+          sha256sum "$archive" | tee "$report/source.sha256"
+          python3 - "$dir/Makefile" "$FIX" "$archive" <<'EDIT'
+          from pathlib import Path
+          import hashlib, re, sys
+          mf,sha,archive = Path(sys.argv[1]),sys.argv[2],Path(sys.argv[3])
+          s = mf.read_text()
+          for key, value in {
+              "PKG_SOURCE_DATE":"2026-11-05", "PKG_SOURCE_VERSION":sha,
+              "PKG_MIRROR_HASH":hashlib.sha256(archive.read_bytes()).hexdigest(), "PKG_RELEASE":"1"
+          }.items():
+              s,n = re.subn(r"(?m)^"+key+r"\s*:?=[^\n]*$",key+":="+value,s)
+              if n!=1: raise SystemExit("Unexpected old recipe field: "+key)
+          i=s.index("include $(INCLUDE_DIR)/package.mk")
+          s=s[:i]+"PKG_VERSION:=2026-11-05-93b05e0b\nPKG_SOURCE:=uhttpd-$(PKG_VERSION).tar.xz\n\n"+s[i:]
+          i=s.index("define Package/uhttpd/install")
+          s=s[:i]+("CMAKE_OPTIONS += -DTLS_SUPPORT=ON -DUBUS_SUPPORT=ON "
+                   "-DLUA_SUPPORT=OFF -DUCODE_SUPPORT=OFF\n\n")+s[i:]
+          mf.write_text(s)
+          EDIT
+          git diff -- "$dir/Makefile" > "$report/recipe.diff"
+          # Never import contemporary feeds into this historical tree.
+          phase "Set target and select packages"
+          cat > .config <<'CONF'
+          # CONFIG_USE_APK is not set
+          CONFIG_TARGET_rockchip=y
+          CONFIG_TARGET_rockchip_armv8=y
+          CONFIG_TARGET_rockchip_armv8_DEVICE_friendlyarm_nanopi-r4se=y
+          CONFIG_PACKAGE_uhttpd=y
+          CONFIG_PACKAGE_uhttpd-mod-ubus=y
+          # CONFIG_PACKAGE_uhttpd-mod-lua is not set
+          # CONFIG_PACKAGE_uhttpd-mod-ucode is not set
+          CONFIG_PACKAGE_libustream-openssl=y
+          # CONFIG_PACKAGE_libustream-wolfssl is not set
+          # CONFIG_PACKAGE_libustream-mbedtls is not set
+          CONFIG_PACKAGE_libopenssl=y
+          CONFIG_PACKAGE_ubus=y
+          CONFIG_PACKAGE_ubusd=y
+          CONFIG_PACKAGE_libgcc=y
+          CONFIG_PACKAGE_libc=y
+          CONFIG_DEVEL=y
+          CONFIG_BUILD_LOG=y
+          # CONFIG_SIGNED_PACKAGES is not set
+          # CONFIG_ALL is not set
+          # CONFIG_ALL_KMODS is not set
+          # CONFIG_ALL_NONSHARED is not set
+          CONF
+          make defconfig
+          cp .config "$report/build.config"
+          for cfg in TARGET_rockchip_armv8_DEVICE_friendlyarm_nanopi-r4se PACKAGE_uhttpd PACKAGE_uhttpd-mod-ubus PACKAGE_libustream-openssl PACKAGE_ubusd; do
+            grep -qx "CONFIG_$cfg=y" .config || { echo "Not selected: $cfg"; exit 1; }
+          done
+          if grep -qx 'CONFIG_USE_APK=y' .config; then
+            echo 'Expected an opkg / IPK build'; exit 1
+          fi
+          if grep -Eq '^CONFIG_PACKAGE_uhttpd-mod-(lua|ucode)=[ym]' .config; then
+            echo 'Unexpected plugin selected by original tree. Review selectors in build.config.'; exit 1
+          fi
+          jobs=$(nproc)
+          if (( jobs > 4 )); then jobs=4; fi
+          for target in tools/install toolchain/install \
+              target/linux/compile \
+              package/libs/toolchain/compile \
+              package/libs/ustream-ssl/compile package/system/ubus/compile "$dir/compile"; do
+            phase "make $target"
+            if ! make -j"$jobs" "$target" V=s; then
+              echo "Retrying that target once with one job"
+              make -j1 "$target" V=s
+            fi
+          done
+          sha256sum -c "$report/source.sha256"
+          git diff --exit-code -- package/libs package/system/ubus toolchain "$dir/files"
+          phase "Check IPK metadata, runtime libraries and QEMU"
+          python3 "$HOME/check.py"
+          phase "Passed build and emulation checks. Device validation still required."
+          R4SE_BUILD
+          cat > /home/builder/check.py <<'R4SE_VERIFY'
+          """Read IPKs as data. Never run package maintainer scripts on the runner."""
+          from pathlib import Path
+          import email.parser, hashlib, http.client, io, os, re, shutil, ssl, subprocess, tarfile, tempfile, time
+          from contextlib import contextmanager
+
+          HOME=Path.home()
+          OUT=HOME/'checks'
+          FIX='2026-11-05-93b05e0b-1'
+          M='uhttpd-mod-ubus'
+          U='uhttpd'
+          FILES={U:'usr/sbin/uhttpd', M:'usr/lib/uhttpd_ubus.so'}
+          ABI={'libc.so','libgcc_s.so.1','libblobmsg_json.so.20240329','libjson_script.so.20240329',
+               'libubox.so.20240329','libubus.so.20241020','libjson-c.so.5','libustream-ssl.so',
+               'libcrypto.so.3','libssl.so.3'}
+          DEPENDS={
+              U:{'libc','libubox20240329','libblobmsg-json20240329','libjson-script20240329','libjson-c5'},
+              M:{'libc','uhttpd','libubus20241020','libblobmsg-json20240329'}
+          }
+          # Exact package versions from the R25.8.8 baseline. Used only in the emulator.
+          BASELINE={
+              'libubox20240329':'2024-03-29-eb9bcb64-1', 'libubus20241020':'2024-10-20-252a9b0c-1',
+              'libblobmsg-json20240329':'2024-03-29-eb9bcb64-1', 'libjson-script20240329':'2024-03-29-eb9bcb64-1',
+              'libjson-c5':'0.17-1', 'libustream-openssl20201210':'2022-12-08-9217ab46-1',
+              'libopenssl3':'3.5.2-1', 'libc':'1.2.5-4', 'ubusd':'2024-10-20-252a9b0c-1', 'libgcc1':'13.3.0-4'
+          }
+          # Only stock files. No live configuration, certificates or keys.
+          STOCK={
+              'etc/init.d/uhttpd':'17d3ead42f306ff6332b0affade966618187f6f82ecc6609223eddb92fb5a887',
+              'etc/config/uhttpd':'bcf5f1c5e714cdc46e7855da53ba4c427c37735267ea17eebf958f24efd7d247',
+              'etc/uci-defaults/00_uhttpd_ubus':'29a00c6ed18c222e512b545700ab27bb30e482de5e3778d0d84917fb1fc8a601'
+          }
+
+          def require(ok,msg):
+              if not ok: raise RuntimeError(msg)
+
+          def member_path(v):
+              while v.startswith('./'): v=v[2:]
+              require(not v.startswith('/') and '..' not in Path(v).parts, 'Bad archive member')
+              return v
+
+          def parts(ipk):
+              # OpenWrt traditionally wraps the two tarballs inside another gzip tarball.
+              if ipk.read_bytes()[:8]==b'!<arch>\n':
+                  return {name:subprocess.check_output(['ar','p',str(ipk),name]) for name in ('data.tar.gz','control.tar.gz')}
+              with tarfile.open(ipk,'r:*') as a:
+                  return {member_path(m.name):a.extractfile(m).read() for m in a if m.isfile()}
+
+          def inspect(ipk):
+              files=parts(ipk)
+              with tarfile.open(fileobj=io.BytesIO(files['control.tar.gz']),mode='r:*') as a:
+                  raw={member_path(m.name):a.extractfile(m).read() for m in a if m.isfile()}
+              control=email.parser.BytesParser().parsebytes(raw['control'])
+              data={}
+              with tarfile.open(fileobj=io.BytesIO(files['data.tar.gz']),mode='r:*') as a:
+                  for m in a:
+                      k=member_path(m.name)
+                      if m.isdir(): continue
+                      require(k not in data,'Duplicate archive member '+k)
+                      if m.isfile(): data[k]=a.extractfile(m).read()
+                      elif m.issym() or m.islnk(): data[k]=Path(m.linkname).name
+                      else: raise RuntimeError('Unexpected special file: '+k)
+              return control,raw,data
+
+          def package(name):
+              files=[p for p in Path('bin').rglob(name+'_*.ipk') if p.name.split('_')[0]==name]
+              require(len(files)==1, 'Need exactly one IPK: '+name+' found '+str(files))
+              return files[0]
+
+          def inspect_candidate(name,control,raw,data):
+              require(control['Package']==name and control['Version']==FIX and control['Architecture']=='aarch64_generic',
+                      'Unexpected package identity: '+str(control))
+              deps=[v.strip() for v in control.get('Depends','').split(',') if v.strip()]
+              require(sorted(deps)==sorted(DEPENDS[name]),'R25 dependency mismatch for '+name+' '+str(deps))
+              require(not any(control.get(k) for k in ('Conflicts','Replaces','Provides','Pre-Depends','Breaks')),'Unexpected replacement')
+              # LEDE generates this sysupgrade list for the certificate and key created on the device.
+              keep='lib/upgrade/keep.d/uhttpd'
+              if name==U:
+                  require(data.get(keep)==b'/etc/uhttpd.crt\n/etc/uhttpd.key\n',
+                          'Missing or unexpected uhttpd sysupgrade keep list')
+              allowed={U:{FILES[U],'etc/config/uhttpd','etc/init.d/uhttpd',keep},M:{FILES[M],'etc/uci-defaults/00_uhttpd_ubus'}}
+              require(set(data)==allowed[name], 'Unexpected payload '+str(list(data)))
+              require(all(isinstance(x,bytes) for x in data.values()),'Unexpected candidate symlink')
+              require(set(raw)<={'control','postinst','prerm','conffiles','files-sha256sum'},'Unexpected control files '+str(list(raw)))
+              for k in set(data) & STOCK.keys():
+                  require(hashlib.sha256(data[k]).hexdigest()==STOCK[k],'Changed stock file '+k)
+              with (OUT/'binaries.sha256').open('a') as log:
+                  print(hashlib.sha256(data[FILES[name]]).hexdigest()+'  /'+FILES[name],file=log)
+              (OUT/(name+'.files.txt')).write_text('\n'.join(sorted(data))+'\n')
+              for k,v in raw.items():
+                  if k in {'control','conffiles','postinst','prerm','preinst','postrm'}:
+                      (OUT/(name+'.'+k+'.txt')).write_bytes(v)
+
+          def elf(name,path):
+              info=subprocess.check_output(['readelf','-W','-h','-l','-d',str(path)],text=True)
+              (OUT/(name+'.elf.txt')).write_text(info)
+              require('ELF64' in info and 'AArch64' in info and 'little endian' in info,'Wrong ELF target')
+              require(not re.search(r'\((?:RPATH|RUNPATH)\)',info),'Unexpected runtime paths')
+              if name==U: require('/lib/ld-musl-aarch64.so.1' in info,'Wrong musl loader')
+              needed=set(re.findall(r'\(NEEDED\).*?\[([^\]]+)\]',info))
+              require(needed and needed<=ABI,'Unexpected ELF libraries: '+str(needed-ABI))
+              require(('libubus.so.20241020' if name==M else 'libubox.so.20240329') in needed,'Missing target ABI')
+              print(name,sorted(needed),flush=True)
+
+          def put(path,data,mode=0o644):
+              require(isinstance(data,bytes),'Missing regular file: '+str(path))
+              path.parent.mkdir(parents=True,exist_ok=True)
+              path.write_bytes(data)
+              path.chmod(mode)
+
+          def rootfs(root):
+              # Use actual dependency IPKs generated by the frozen tree, not runner libraries.
+              all_libs={}
+              with (OUT/'test-libraries.txt').open('w') as log:
+                  for expected,version in BASELINE.items():
+                      c,_,d=inspect(package(expected))
+                      n,v=c['Package'],c['Version']
+                      print(n,v,c['Architecture'],file=log,flush=True)
+                      require((n,v,c['Architecture'])==(expected,version,'aarch64_generic'),
+                              'R25 library mismatch '+str((n,v,c['Architecture']))+' expected '+expected+' '+version)
+                      if n=='ubusd': put(root/'ubusd',d['sbin/ubusd'],0o755)
+                      for k,b in d.items():
+                          if Path(k).parent.as_posix() in ('lib','usr/lib'): all_libs[Path(k).name]=b
+              for lib in sorted(ABI):
+                  obj=all_libs.get(lib)
+                  for _ in range(6):
+                      if not isinstance(obj,str): break
+                      obj=all_libs.get(obj)
+                  put(root/'lib'/lib,obj,0o755)
+              (root/'lib/ld-musl-aarch64.so.1').symlink_to('libc.so')
+
+          @contextmanager
+          def run(root,exe,*args):
+              p=subprocess.Popen(['qemu-aarch64','-L',str(root),'-E','OPENSSL_CONF=/dev/null','-E','LD_LIBRARY_PATH='+str(root/'lib'),
+                                  str(root/exe),*map(str,args)],cwd=root)
+              try: yield p
+              finally:
+                  if p.poll() is None:
+                      p.terminate()
+                      try: p.wait(4)
+                      except subprocess.TimeoutExpired: p.kill(); p.wait()
+
+          def probe(root):
+              www=root/'www'
+              put(www/'test.txt',b'R4SE check\n')
+              # Throwaway credentials never leave this test directory.
+              crt,key=root/'test.pem',root/'key.pem'
+              subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost',
+                              '-addext','subjectAltName=IP:127.0.0.1','-keyout',str(key),'-out',str(crt)],
+                              check=True,stderr=subprocess.DEVNULL)
+              ctx=ssl.create_default_context(cafile=str(crt))
+              sock=root/'ubus.sock'
+              with run(root,'ubusd','-s',sock) as bus:
+                  for _ in range(100):
+                      if sock.exists() or bus.poll() is not None: break
+                      time.sleep(.1)
+                  require(bus.poll() is None and sock.exists(),'Test ubusd not ready')
+                  with run(root,'uhttpd','-f','-h',www,'-p','127.0.0.1:18080','-s','127.0.0.1:18443',
+                           '-C',crt,'-K',key,'-u','/ubus','-U',sock) as web:
+                      for tls,port in [(False,18080),(True,18443)]:
+                          for attempt in range(50):
+                              require(web.poll() is None and bus.poll() is None,'Guest process exited')
+                              c=(http.client.HTTPSConnection('127.0.0.1',port,timeout=3,context=ctx) if tls else
+                                 http.client.HTTPConnection('127.0.0.1',port,timeout=3))
+                              try:
+                                  c.request('GET','/test.txt')
+                                  r=c.getresponse()
+                                  require(r.status==200 and r.read()==b'R4SE check\n','Static response failed')
+                                  print('Loopback OK',port,flush=True)
+                                  break
+                              except ConnectionRefusedError:
+                                  if attempt==49: raise
+                                  time.sleep(.1)
+                              finally: c.close()
+                      maps=Path('/proc/'+str(web.pid)+'/maps').read_text()
+                      for so in ('uhttpd_ubus.so','libubox.so.20240329','libubus.so.20241020','libustream-ssl.so','libssl.so.3','libcrypto.so.3'):
+                          require(str(root/'lib'/so) in maps,'Module not mapped: '+so)
+                      require(web.poll() is None and bus.poll() is None,'Guest exited')
+                      print('Guest module and TLS mappings OK',flush=True)
+
+          def main():
+              with tempfile.TemporaryDirectory(dir=HOME) as d:
+                  root=Path(d)
+                  for n in (U,M):
+                      f=package(n)
+                      c,raw,data=inspect(f)
+                      inspect_candidate(n,c,raw,data)
+                      exe=root/('uhttpd' if n==U else 'lib/uhttpd_ubus.so')
+                      put(exe,data[FILES[n]],0o755)
+                      elf(n,exe)
+                  rootfs(root)
+                  probe(root)
+              pending=HOME/'pending'
+              pending.mkdir()
+              with (pending/'SHA256SUMS').open('w') as sums:
+                  for n in (U,M):
+                      f=package(n)
+                      shutil.copyfile(f,pending/f.name)
+                      print(hashlib.sha256(f.read_bytes()).hexdigest()+'  '+f.name,file=sums)
+              (pending/'README.txt').write_text('NanoPi R4SE R25.8.8 / LEDE 02e01b92 only. Keep separate from R23 IPKs with the same filenames.\nCandidates only. Review diagnostics and run an offline opkg dry run before installation. Device and LuCI untested.\n')
+              pending.rename(HOME/'candidates')
+
+          if __name__=='__main__': main()
+          R4SE_VERIFY
+          bash -n /home/builder/build.sh
+          python3 -m py_compile /home/builder/check.py
+
+      - name: Build with the R25.8.8 tree and run isolated ARM64 checks
+        run: |
+          set -Eeuo pipefail
+          cd /home/builder
+          runuser -u builder -- env -i HOME=/home/builder USER=builder LOGNAME=builder \
+            LC_ALL=C TZ=UTC PATH=/usr/local/bin:/usr/bin:/bin \
+            /bin/bash /home/builder/build.sh 2>&1 | \
+            awk 'NR < 35 || NR % 300 == 0 || /^(make |Resolve |Check |Set target |Retrying |Loopback |Guest |Passed |Failure |Traceback|RuntimeError|fatal:)|[Ee]rror[: ]/ { print substr($0,1,700); fflush() }'
+
+      - name: Gather diagnostics without uploading source or toolchain
+        if: always()
+        run: |
+          set -Eeuo pipefail
+          mkdir -p diagnostics
+          cd /home/builder || exit 1
+          if test -f build.log; then tail -c 2500000 build.log > "$GITHUB_WORKSPACE/diagnostics/build-tail.log"; fi
+          if test -d checks; then
+            find checks -maxdepth 1 -type f -size -3M -exec cp -- {} "$GITHUB_WORKSPACE/diagnostics/" \;
+          fi
+          if test -f checks/last-step.txt; then
+            cat checks/last-step.txt >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if test -d candidates; then
+            cd candidates
+            sha256sum -c SHA256SUMS
+            mkdir "$GITHUB_WORKSPACE/verified"
+            cp -- uhttpd_*.ipk uhttpd-mod-ubus_*.ipk SHA256SUMS README.txt "$GITHUB_WORKSPACE/verified/"
+            echo 'R4SE R25.8.8 only. Keep these files separate from R23 packages.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Save build diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: R4SE-uhttpd-R25-diagnostics
+          path: diagnostics/
+          retention-days: 10
+          if-no-files-found: warn
+
+      - name: Save the two candidate IPKs only after all checks passed
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: R4SE-uhttpd-R25-candidates
+          path: verified/
+          retention-days: 10
+          if-no-files-found: error

@@ -1,0 +1,768 @@
+# Linksys WRT32X | LEDE r7848-c919ada1c | mvebu/cortexa9 | opkg
+# 手动编译两个候选包。只在托管 runner 测试，不访问设备，不发布固件。
+# 专用于现有 UCI 身份和临时客户端目录。LuCI 与启动脚本统一读取 network 行。
+# 旧 join 仅保留用于回退。防火墙和 DHCP 由现有系统管理，不运行迁移或全局提交。
+name: WRT32X ZeroTier 1.16.2 + LuCI - build two IPKs
+"on":
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:22.04
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Prepare isolated build environment
+        run: |
+          set -Eeuo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get -o Acquire::Retries=3 update
+          apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            ca-certificates passwd util-linux file git curl wget rsync gawk bash perl \
+            build-essential gcc-multilib g++-multilib binutils autoconf automake autopoint \
+            bison bzip2 ccache cmake cpio device-tree-compiler flex gettext gperf help2man \
+            intltool libelf-dev libglib2.0-dev libncurses5-dev libncursesw5-dev libreadline-dev \
+            libssl-dev libtool libtool-bin libxml2-utils libzstd-dev ninja-build patch pkg-config \
+            python3 python3-distutils python3-setuptools python3-pyelftools python3-dev \
+            python-is-python3 swig texinfo unzip xsltproc xz-utils zlib1g-dev zstd \
+            nodejs busybox qemu-user openssl time debianutils python3-venv libyaml-dev libgmp-dev libmpc-dev libmpfr-dev libcap-dev
+          useradd -m -s /bin/bash builder
+          install -d -o builder -g builder /home/builder/checks
+
+      - name: Prepare read-only UCI client adapter and narrow LuCI recipe
+        run: |
+          set -Eeuo pipefail
+          cd /home/builder
+          cat > client.init <<'WRT_INIT'
+          #!/bin/sh /etc/rc.common
+          # Dedicated WRT32X client. Keep the installed UCI and transient home layout.
+          # Read the network rows shown by LuCI. Never fall back to a stale list join.
+          START=90
+          USE_PROCD=1
+          PROG=/usr/bin/zerotier-one
+          ZT_BASE=/var/lib/zerotier-one
+
+          zt_profile() {
+              case "$1" in sample_config|global) ;; *) invalid=1; return ;; esac
+              [ -z "$profile" ] || invalid=1
+              profile="$1"
+          }
+
+          zt_check_row() {
+              local id enabled
+              config_get_bool enabled "$1" enabled 1
+              [ "$enabled" = 1 ] || return 0
+              config_get id "$1" id
+              case "$id" in *[!0-9a-fA-F]*) invalid=1; return ;; esac
+              [ "${#id}" = 16 ] || { invalid=1; return; }
+              id="$(printf '%s' "$id" | tr A-F a-f)"
+              case " $ids " in *" $id "*) invalid=1; return ;; esac
+              ids="${ids:+$ids }$id"
+          }
+
+          zt_write_row() {
+              local id enabled managed public default_route dns
+              config_get_bool enabled "$1" enabled 1
+              [ "$enabled" = 1 ] || return 0
+              config_get id "$1" id
+              id="$(printf '%s' "$id" | tr A-F a-f)"
+              config_get_bool managed "$1" allow_managed 1
+              config_get_bool public "$1" allow_global 0
+              config_get_bool default_route "$1" allow_default 0
+              config_get_bool dns "$1" allow_dns 0
+              printf 'allowManaged=%s\nallowGlobal=%s\nallowDefault=%s\nallowDNS=%s\n' \
+                  "$managed" "$public" "$default_route" "$dns" > "$home/networks.d/$id.local.conf" &&
+                  touch "$home/networks.d/$id.conf" || invalid=1
+          }
+
+          zt_runtime() (
+              umask 077
+              local f
+              # Only a volatile client home, never a controller directory or external link.
+              [ ! -L "$home" ] && [ ! -L "$home/networks.d" ] || return 1
+              mkdir -p "$home/networks.d" || return 1
+              chmod 700 "$home" "$home/networks.d" || return 1
+              if [ -L "$ZT_BASE" ]; then
+                  [ "$(readlink "$ZT_BASE")" = "$home" ] || return 1
+              else
+                  [ ! -e "$ZT_BASE" ] && ln -s "$home" "$ZT_BASE" || return 1
+              fi
+              f="$home/identity.secret"
+              [ ! -L "$f" ] || return 1
+              if [ -e "$f" ]; then
+                  [ -f "$f" ] && [ "$(cat "$f")" = "$secret" ] || return 1
+              else
+                  printf '%s\n' "$secret" > "$f" || return 1
+              fi
+              chmod 600 "$f" || return 1
+              if [ -n "$localconf" ]; then
+                  [ -f "$localconf" ] || return 1
+                  ln -snf "$localconf" "$home/local.conf" || return 1
+              elif [ -L "$home/local.conf" ]; then
+                  rm -f "$home/local.conf" || return 1
+              fi
+              # Only retire disabled or removed memberships in this RAM directory.
+              for f in "$home"/networks.d/*.conf; do
+                  [ ! -L "$f" ] || return 1
+                  [ -f "$f" ] || continue
+                  local name="${f##*/}"
+                  case " $ids " in
+                      *" ${name%%.*} "*) ;;
+                      *) rm -f "$f" || return 1 ;;
+                  esac
+              done
+              config_foreach zt_write_row network
+              [ "$invalid" = 0 ]
+          )
+
+          start_service() {
+              local profile='' ids='' invalid=0 enabled secret port persistent localconf home
+              config_load zerotier || return 1
+              config_foreach zt_profile zerotier
+              [ "$invalid" = 0 ] && [ -n "$profile" ] || return 1
+              config_get_bool enabled "$profile" enabled 0
+              [ "$enabled" = 1 ] || return 0
+              config_get secret "$profile" secret
+              config_get persistent "$profile" config_path
+              config_get port "$profile" port
+              config_get localconf "$profile" local_conf_path
+              [ -n "$localconf" ] || config_get localconf "$profile" local_conf
+              [ -n "$secret" ] && [ -z "$persistent" ] || {
+                  echo 'Existing client identity and a volatile client home are required' >&2
+                  return 1
+              }
+              case "$port" in *[!0-9]*) return 1 ;; esac
+              [ -z "$port" ] || [ "$port" -le 65535 ] || return 1
+              home="${ZT_BASE}_$profile"
+              config_foreach zt_check_row network
+              [ "$invalid" = 0 ] && zt_runtime || {
+                  echo 'Invalid network entries or conflicting runtime home' >&2
+                  return 1
+              }
+              procd_open_instance
+              procd_set_param command "$PROG" ${port:+-p$port} "$home"
+              procd_set_param stderr 1
+              procd_set_param respawn
+              procd_close_instance
+          }
+
+          reload_service() {
+              stop
+              start
+          }
+
+          service_triggers() {
+              procd_add_reload_trigger zerotier
+          }
+          WRT_INIT
+          cat > frontend.mk <<'WRT_FRONTEND_MK'
+          include $(TOPDIR)/rules.mk
+
+          PKG_NAME:=luci-app-zerotier
+          PKG_VERSION:=26.362.35421~8f7ead0
+          PKG_RELEASE:=1wrt32x1
+          PKG_LICENSE:=GPL-3.0-only
+
+          include $(INCLUDE_DIR)/package.mk
+
+          define Package/luci-app-zerotier
+            SECTION:=luci
+            CATEGORY:=LuCI
+            TITLE:=ZeroTier client configuration for WRT32X
+            DEPENDS:=+zerotier
+            PKGARCH:=all
+          endef
+
+          define Build/Prepare
+          	mkdir -p $(PKG_BUILD_DIR)
+          endef
+          define Build/Configure
+          endef
+          define Build/Compile
+          endef
+          define Package/luci-app-zerotier/install
+          	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/zerotier
+          	$(INSTALL_DATA) ./files/config.js ./files/interface.js $(1)/www/luci-static/resources/view/zerotier/
+          	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d $(1)/usr/share/rpcd/acl.d
+          	$(INSTALL_DATA) ./files/menu.json $(1)/usr/share/luci/menu.d/luci-app-zerotier.json
+          	$(INSTALL_DATA) ./files/acl.json $(1)/usr/share/rpcd/acl.d/luci-app-zerotier.json
+          endef
+
+          $(eval $(call BuildPackage,luci-app-zerotier))
+          WRT_FRONTEND_MK
+          cat > adapt.py <<'WRT_ADAPT_PY'
+          """Generate a pair of upgrade-only packages. Never package feed-wide migration hooks."""
+          from pathlib import Path
+          import shutil, hashlib
+
+          p = Path('package')
+          z = p/'zerotier'
+          l = p/'luci-app-zerotier'
+          hou = Path.home()
+          app = hou/'ui/applications/luci-app-zerotier'
+          js = app/'htdocs/luci-static/resources/view/zerotier'
+          files = l/'files'
+          files.mkdir(parents=True)
+          def check(file, digest):
+              if hashlib.sha256(file.read_bytes()).hexdigest() != digest:
+                  raise RuntimeError('Unexpected source: '+str(file))
+          check(z/'Makefile', '11ac0be8ed94325a46894f32037e6d5a6646b509b566fc5a138558d6ab088d62')
+          check(z/'files/etc/init.d/zerotier', '689a554cfab9d634e1bf968deae76828d9d94b84abe0ba979317656ad4e57d4a')
+          check(p/'miniupnpc/Makefile', '5d8bc8c5c33fcf8e15168ba340e2811ac965ee570ba9b57d0cf92f85d27ba63b')
+          check(p/'libnatpmp/Makefile', '8b95ccdab200b1f30c5dcab84e774617c9a752a300ee4feda090a903ae029551')
+          check(js/'config.js', '73a1e93797b7839e2118eaab9f8012aae5ed073cd91fdc2582e7aa46db589f4e')
+          check(js/'interface.js', '6e43458f7a73e2b57af67cb0dedc6497082082f67ad78f0c47c96b9456278489')
+          for sub,name,digest in [
+              ('rpcd/acl.d','acl','2c596c92fcddbfcc49194d188010d4d8eaf9b9242adcffcc5157af3c46c1606a'),
+              ('luci/menu.d','menu','7932f73cc85f10500baa96d2e92e66604212d87a7bca68689c7a56ce694aa5f8')]:
+              f = app/'root/usr/share'/sub/'luci-app-zerotier.json'
+              check(f,digest)
+              shutil.copyfile(f,files/(name+'.json'))
+
+          # Keep upstream source, patches, compiler switches and dependencies. Install only
+          # the client, its two aliases, our procd adapter and a disabled fallback conffile.
+          mk = (z/'Makefile').read_text().replace('PKG_RELEASE:=1\n','PKG_RELEASE:=1wrt32x1\n')
+          mk = mk.replace('/etc/zerotier.conf\n/etc/zerotier\n','')
+          mk = mk[:mk.index('\t$(INSTALL_DIR) $(1)/etc/uci-defaults')] + """\t$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d
+          \t$(INSTALL_BIN) ./wrt.init $(1)/etc/init.d/zerotier
+          \t$(INSTALL_CONF) ./wrt.config $(1)/etc/config/zerotier
+          endef
+
+          $(eval $(call BuildPackage,zerotier))
+          """
+          (z/'Makefile').write_text(mk)
+          (z/'wrt.config').write_text("config zerotier 'sample_config'\n\toption enabled '0'\n")
+          shutil.copyfile(hou/'client.init',z/'wrt.init')
+          shutil.copyfile(hou/'frontend.mk',l/'Makefile')
+          # Use existing translations, ACL and menu. The only network source is config network.
+          s = (js/'config.js').read_text().replace("'require tools.widgets as widgets';\n",'')
+          s = s.replace('render() {',"""load() {
+                  return uci.load('zerotier');
+              },
+
+              render() {
+                  const profiles = uci.sections('zerotier', 'zerotier');
+                  if (profiles.length !== 1 || !['global','sample_config'].includes(profiles[0]['.name']))
+                      throw new Error('Unexpected ZeroTier client profile');
+                  const profile = profiles[0]['.name'];""")
+          s = s.replace("form.NamedSection, 'global',", "form.NamedSection, profile,")
+          # Leave identity, persistent storage and firewall management outside this view.
+          s = s[:s.index("o = s.option(form.Value, 'secret'")] + s[s.index("o = s.option(form.Button, '_panel'"):]
+          s = s[:s.index("o = s.option(form.Flag, 'fw_allow_input'")] + s[s.index('return m.render();'):]
+          s = s.replace("o.width = '20%';", """o.width = '20%';
+                  o.validate = function(section, value) {
+                      return /^[0-9A-Fa-f]{16}$/.test(value) || _('Invalid network ID');
+                  };""")
+          s = s.replace('o.default = o.enabled;', 'o.default = o.enabled;\n\t\to.rmempty = false;')
+          s = s.replace('"_blank"', '"_blank","noopener"').replace("'_blank');", "'_blank','noopener');")
+          (files/'config.js').write_text(s)
+          shutil.copyfile(js/'interface.js',files/'interface.js')
+          WRT_ADAPT_PY
+          busybox ash -n client.init
+          bash -n client.init
+          python3 -m py_compile adapt.py
+
+      - name: Prepare isolated tests and pinned LEDE build
+        run: |
+          set -Eeuo pipefail
+          cd /home/builder
+          cat > ui.js <<'WRT_UI_JS'
+          const fs = require('fs'), assert = require('assert');
+          const dir = 'package/luci-app-zerotier/files/';
+          const read = name => fs.readFileSync(dir + name, 'utf8');
+          const view = {extend(o){return o}};
+          const rpc = {declare(){return ()=>{}}};
+          let profile = 'sample_config', fields, named;
+          const uci = {load(){return Promise.resolve()}, sections(){return [{'.name':profile}]}};
+          class MapStub {
+              constructor(c){assert.strictEqual(c,'zerotier'); fields={}}
+              section(t,n){
+                  if (t === 'named') named=n;
+                  return {option(t,k){return fields[(n||'status')+'.'+k]={enabled:'1'}}};
+              }
+              render(){return fields}
+          }
+          const form = {Map:MapStub, NamedSection:'named',GridSection:'grid', TypedSection:'typed'};
+          const page = new Function('view','rpc','uci','form','_', read('config.js'))(view,rpc,uci,form,x=>x);
+          const iface = new Function('view','fs','ui',read('interface.js'))(view,{},{});
+          assert.strictEqual(typeof iface.load,'function');
+          assert.strictEqual(typeof iface.render,'function');
+          for (profile of ['sample_config','global']){
+              page.render();
+              assert.strictEqual(named,profile);
+              assert(fields[profile+'.enabled']);
+              assert.strictEqual(fields['network.enabled'].default,'1');
+              assert.strictEqual(fields['network.enabled'].rmempty,false);
+              assert.strictEqual(fields['network.allow_managed'].default,'1');
+              assert.strictEqual(fields['network.id'].validate('x','0123456789abcdef'),true);
+              assert.notStrictEqual(fields['network.id'].validate('x','../../bad'),true);
+              for (const name of ['allow_global','allow_default','allow_dns']) assert(fields['network.'+name]);
+              assert(!Object.keys(fields).some(k=>/fw_|secret|join|config_path/.test(k)));
+          }
+          assert.deepStrictEqual(JSON.parse(read('acl.json'))['luci-app-zerotier'].write,{uci:['zerotier']});
+          JSON.parse(read('menu.json'));
+          console.log('LuCI form fields and write ACL OK');
+          WRT_UI_JS
+          cat > smoke.sh <<'WRT_SMOKE_SH'
+          #!/bin/bash
+          # Isolated config/procd fixture. Do not start the daemon or use real node data.
+          set -eo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          . package/base-files/files/lib/functions.sh
+          . "$HOME/client.init"
+          ZT_BASE="$tmp/zerotier-one"
+          home_test="${ZT_BASE}_sample_config"
+          mkdir "$tmp/protected"
+          for f in zerotier network firewall dhcp; do printf 'fixture %s\n' "$f" > "$tmp/protected/$f"; done
+          for i in {1..15}; do echo "dhcp fixture $i"; done > "$tmp/protected/dhcp.pending"
+          sha256sum "$tmp"/protected/* > "$tmp/before"
+          old=0000000000000001
+          new=0000000000000002
+          mode=default
+          uci_load() {
+              [ "$1" = zerotier ] || exit 1
+              config zerotier sample_config
+              option enabled 1
+              [ "$mode" = missing ] || option secret 'fixture-only'
+              list join "$old"
+              if [ "$mode" != removed ]; then
+                  config network row
+                  option id "$new"
+                  option fw_allow_input 1
+                  option fw_allow_forward 1
+                  option fw_allow_masq 1
+                  case "$mode" in
+                      off) option enabled 0 ;;
+                      on) option enabled 1 ;;
+                      duplicate) config network again; option id "$new" ;;
+                      unmanaged) option allow_managed 0 ;;
+                      bad) option id '../invalid' ;;
+                  esac
+              fi
+          }
+          uci() { echo 'unexpected UCI write' >&2; exit 1; }
+          procd_open_instance() { :; }
+          procd_set_param() { if [ "$1" = command ]; then printf '%s\n' "$2" "$3" > "$tmp/cmd"; fi; }
+          procd_close_instance() { :; }
+          launch() (
+              # rc.common runs without errexit. Each service call gets a fresh shell.
+              set +e
+              start_service
+          )
+          for mode in default off on removed on unmanaged on; do
+              rm -f "$tmp/cmd"
+              launch
+              grep -Fxq /usr/bin/zerotier-one "$tmp/cmd"
+              grep -Fxq "$home_test" "$tmp/cmd"
+              test "$(readlink "$ZT_BASE")" = "$home_test"
+              test "$(cat "$ZT_BASE/identity.secret")" = fixture-only
+              test "$(stat -c %a "$ZT_BASE/identity.secret")" = 600
+              test ! -e "$ZT_BASE/networks.d/$old.conf"
+              count=$(find "$ZT_BASE/networks.d" -type f | wc -l)
+              if [[ $mode = off || $mode = removed ]]; then
+                  test "$count" = 0
+              else
+                  test "$count" = 2
+                  test -f "$ZT_BASE/networks.d/$new.conf"
+                  m=1
+                  if [[ $mode = unmanaged ]]; then m=0; fi
+                  printf 'allowManaged=%s\nallowGlobal=0\nallowDefault=0\nallowDNS=0\n' "$m" |
+                      cmp - "$ZT_BASE/networks.d/$new.local.conf"
+              fi
+              echo "Fixture mode $mode OK"
+          done
+          for mode in bad missing duplicate; do
+              rm -f "$tmp/cmd"
+              if launch 2>/dev/null; then exit 1; fi
+              test ! -e "$tmp/cmd"
+          done
+          sha256sum -c "$tmp/before"
+          echo "Fixture checks passed. No live system or device settings used."
+          WRT_SMOKE_SH
+          cat > build.sh <<'WRT_BUILD_SH'
+          #!/usr/bin/env bash
+          set -Eeuo pipefail
+          export LC_ALL=C TZ=UTC GIT_TERMINAL_PROMPT=0
+          umask 022
+          cd "$HOME"
+          report="$HOME/checks"
+          exec > >(tee "$HOME/build.log") 2>&1
+          phase() { printf '%s\n' "$1" | tee "$report/last-step.txt"; }
+          trap 'rc=$?; printf "Failure %s at line %s\n" "$rc" "$LINENO"; exit "$rc"' ERR
+          phase "Resolve immutable toolchain, library, client and UI inputs"
+          BASE=c919ada1cf7b2ad8ba90f188499b8cbbe6f858f8
+          LIBS=a56c17790416d018f6be60f0983e5e3bdeea4f22
+          CLIENT=b34493fb8eb9520d8d33d8d1ab88e757a95e75bf
+          UI=8f7ead000af2499d2b30f3df071be339d1a19923
+          fetch() {
+              local dir=$1 repo=$2 rev=$3 attempt
+              shift 3
+              git init -q "$dir"
+              for attempt in 1 2 3; do
+                  if git -C "$dir" fetch -q --depth=1 --no-tags "https://github.com/coolsnowwolf/$repo.git" "$rev"; then
+                      test "$(git -C "$dir" rev-parse FETCH_HEAD)" = "$rev"
+                      git -C "$dir" log -1 --format='%H %ct %s' FETCH_HEAD > "$report/$dir.txt"
+                      if (( $# )); then
+                          git -C "$dir" checkout -q FETCH_HEAD -- "$@"
+                      else
+                          git -C "$dir" checkout -q --detach FETCH_HEAD
+                      fi
+                      return
+                  fi
+                  sleep "$((attempt * 5))"
+              done
+              return 1
+          }
+          fetch lede lede "$BASE"
+          fetch historical packages "$LIBS" net/miniupnpc libs/libnatpmp
+          fetch client packages "$CLIENT" net/zerotier
+          fetch ui luci "$UI" applications/luci-app-zerotier
+          cd lede
+          test "$(git log -1 --format=%ct)" = 1782734400
+          grep -Eq '^PKG_VERSION[[:space:]]*:?=[[:space:]]*1\.2\.5[[:space:]]*$' toolchain/musl/common.mk
+          grep -Eq '^LINUX_VERSION-6\.6[[:space:]]*=[[:space:]]*\.139[[:space:]]*$' include/kernel-6.6
+          grep -qx 'KERNEL_PATCHVER:=6.6' target/linux/mvebu/Makefile
+          grep -qx 'define Device/linksys_wrt32x' target/linux/mvebu/image/cortexa9.mk
+          grep -qx 'CPU_TYPE:=cortex-a9' target/linux/mvebu/cortexa9/target.mk
+          grep -qx 'CPU_SUBTYPE:=vfpv3-d16' target/linux/mvebu/cortexa9/target.mk
+          grep -qx 'PKG_VERSION:=6.2.0' package/network/utils/iproute2/Makefile
+          echo '34cc73143cd5eee0da6360070e7feb812cdfbcde1480f6316f1a2b5159f629ec  package/base-files/files/lib/functions.sh' | sha256sum -c -
+          phase "Check package inputs and exercise the LuCI and procd adapters"
+          for pkg in miniupnpc libnatpmp zerotier luci-app-zerotier; do
+              test ! -e "package/$pkg"
+          done
+          cp -a ../historical/net/miniupnpc ../historical/libs/libnatpmp ../client/net/zerotier package/
+          python3 "$HOME/adapt.py"
+          node "$HOME/ui.js"
+          bash "$HOME/smoke.sh"
+          cp package/zerotier/Makefile "$report/zerotier.mk"
+          cp "$HOME/client.init" "$report/zerotier.init"
+          cp package/luci-app-zerotier/files/config.js "$report/config.js.txt"
+          phase "Set target and verify opkg, ARMv7 hard-float and selected libraries"
+          cat > .config <<'CONFIG'
+          # CONFIG_USE_APK is not set
+          CONFIG_TARGET_mvebu=y
+          CONFIG_TARGET_mvebu_cortexa9=y
+          CONFIG_TARGET_mvebu_cortexa9_DEVICE_linksys_wrt32x=y
+          CONFIG_PACKAGE_zerotier=y
+          CONFIG_PACKAGE_luci-app-zerotier=y
+          CONFIG_PACKAGE_libminiupnpc=y
+          CONFIG_PACKAGE_libnatpmp=y
+          CONFIG_PACKAGE_libstdcpp=y
+          CONFIG_PACKAGE_libpthread=y
+          CONFIG_PACKAGE_libgcc=y
+          CONFIG_PACKAGE_libatomic=y
+          CONFIG_PACKAGE_opkg=y
+          CONFIG_PACKAGE_libc=y
+          CONFIG_PACKAGE_kmod-tun=y
+          CONFIG_PACKAGE_ip-full=y
+          # CONFIG_PACKAGE_ip-tiny is not set
+          # CONFIG_ZEROTIER_ENABLE_DEBUG is not set
+          # CONFIG_ZEROTIER_ENABLE_SELFTEST is not set
+          CONFIG_DEVEL=y
+          CONFIG_BUILD_LOG=y
+          # CONFIG_SIGNED_PACKAGES is not set
+          # CONFIG_ALL is not set
+          # CONFIG_ALL_KMODS is not set
+          # CONFIG_ALL_NONSHARED is not set
+          CONFIG
+          make defconfig
+          cp .config "$report/build.config"
+          for cfg in TARGET_mvebu_cortexa9_DEVICE_linksys_wrt32x USE_MUSL HAS_FPU PACKAGE_opkg \
+              PACKAGE_zerotier PACKAGE_luci-app-zerotier PACKAGE_libminiupnpc PACKAGE_libnatpmp \
+              PACKAGE_libstdcpp PACKAGE_libgcc PACKAGE_libatomic PACKAGE_libpthread PACKAGE_ip-full PACKAGE_kmod-tun; do
+              grep -qx "CONFIG_$cfg=y" .config || { echo "Not selected: $cfg"; exit 1; }
+          done
+          for cfg in 'TARGET_ARCH_PACKAGES="arm_cortex-a9_vfpv3-d16"' 'GCC_VERSION="13.3.0"' 'BINUTILS_VERSION="2.42"'; do
+              grep -Fxq "CONFIG_$cfg" .config || { echo "Wrong target or toolchain: $cfg"; exit 1; }
+          done
+          if grep -Eq '^CONFIG_(USE_APK|TESTING_KERNEL|ZEROTIER_ENABLE_DEBUG|ZEROTIER_ENABLE_SELFTEST)=y' .config; then
+              echo "Unexpected package format, kernel or build mode"; exit 1
+          fi
+          jobs=$(nproc)
+          if (( jobs > 4 )); then jobs=4; fi
+          for target in tools/install toolchain/install target/linux/compile package/libs/toolchain/compile \
+              package/miniupnpc/compile package/libnatpmp/compile package/zerotier/compile package/luci-app-zerotier/compile; do
+              phase "make $target"
+              if ! make -j"$jobs" "$target" V=s; then
+                  echo "Retrying that target once with one job"
+                  make -j1 "$target" V=s
+              fi
+          done
+          cat > "$report/source.sha256" <<'SUM'
+          2c607f573c6e38815433af289d364a689a203b18b51125f06c4472014d0657f0  dl/zerotier-1.16.2.tar.gz
+          d52a0afa614ad6c088cc9ddff1ae7d29c8c595ac5fdd321170a05f41e634bd1a  dl/miniupnpc-2.3.3.tar.gz
+          e1aa9c4c4219bc06943d6b2130f664daee213fb262fcb94dd355815b8f4536b0  dl/libnatpmp-20150609.tar.gz
+          SUM
+          sha256sum -c "$report/source.sha256"
+          git diff --exit-code -- package/libs toolchain target/linux/mvebu package/base-files
+          phase "Check IPKs, dependencies, hooks and QEMU ARM program loading"
+          python3 "$HOME/check.py"
+          phase "Passed offline checks. Device dry run and backup still required."
+          WRT_BUILD_SH
+          node --check ui.js
+          bash -n smoke.sh
+          bash -n build.sh
+
+      - name: Prepare IPK payload, lifecycle and ARM checks
+        run: |
+          set -Eeuo pipefail
+          cd /home/builder
+          cat > check.py <<'WRT_CHECK_PY'
+          """Audit IPKs as data. No target maintainer script or live ZeroTier daemon is run."""
+          from pathlib import Path
+          import email.parser, hashlib, io, shutil, struct, subprocess, tarfile, tempfile
+
+          HOME=Path.home()
+          OUT=HOME/'checks'
+          ARCH='arm_cortex-a9_vfpv3-d16'
+          LOADER='/lib/ld-musl-armhf.so.1'
+          U='zerotier'
+          M='luci-app-zerotier'
+          TARGET={U:('1.16.2-1wrt32x1',ARCH),M:('26.362.35421~8f7ead0-1wrt32x1','all')}
+          DEPENDS={U:{'libc','libpthread','libstdcpp6','kmod-tun','ip','libminiupnpc','libnatpmp1','libatomic1'},
+                   M:{'libc','zerotier'}}
+          BASELINE={'libc':'1.2.5-4', 'libpthread':'1.2.5-4','libgcc1':'13.3.0-4','libatomic1':'13.3.0-4',
+                    'libstdcpp6':'13.3.0-4','libminiupnpc':'2.3.3-1','libnatpmp1':'20150609-3'}
+          ABI={'libminiupnpc.so.21','libnatpmp.so.1','libstdc++.so.6','libgcc_s.so.1','libc.so','libatomic.so.1'}
+          BIN='usr/bin/zerotier-one'
+          VIEWS='www/luci-static/resources/view/zerotier/'
+          PAIR={
+              U:{BIN:None, 'usr/bin/zerotier-idtool':'zerotier-one', 'usr/bin/zerotier-cli':'zerotier-one',
+                 'etc/init.d/zerotier':HOME/'client.init','etc/config/zerotier':Path('package/zerotier/wrt.config')},
+              M:{VIEWS+'config.js':Path('package/luci-app-zerotier/files/config.js'),
+                 VIEWS+'interface.js':Path('package/luci-app-zerotier/files/interface.js'),
+                 'usr/share/luci/menu.d/luci-app-zerotier.json':Path('package/luci-app-zerotier/files/menu.json'),
+                 'usr/share/rpcd/acl.d/luci-app-zerotier.json':Path('package/luci-app-zerotier/files/acl.json')}
+          }
+          HOOKS={'postinst':'61511dd6dcc9e5ae9038f7ea8b0ecdf3bdd17612af012c3d9536e9aca03691df',
+                 'prerm':'41e62438f65308026184be1d4d931ae9100923e5ae97b146fb678e5b6cd0fc6c'}
+
+          def digest(b):
+              return hashlib.sha256(b).hexdigest()
+
+          def require(ok,msg):
+              if not ok: raise RuntimeError(msg)
+
+          def read_tar(raw, payload=False):
+              files={}
+              with tarfile.open(fileobj=io.BytesIO(raw),mode='r:*') as a:
+                  for m in a:
+                      k=m.name
+                      while k.startswith('./'): k=k[2:]
+                      require(not k.startswith('/') and '..' not in Path(k).parts,'Unsafe archive member')
+                      if m.isdir(): continue
+                      require(k and str(Path(k))==k and k not in files,'Bad or duplicate entry '+k)
+                      if m.isfile():
+                          files[k]=a.extractfile(m).read()
+                          if k in (BIN,'etc/init.d/zerotier'):
+                              require(m.mode & 0o7777 == 0o755,'Wrong executable mode '+k)
+                      elif payload and m.issym():
+                          files[k]=m.linkname
+                      else: raise RuntimeError('Unexpected archive member '+k)
+              return files
+
+          def package(name):
+              files=list(Path('bin').rglob(name+'_*.ipk'))
+              require(len(files)==1, 'Expected one IPK for '+name+' found '+str(files))
+              return files[0]
+
+          def inspect(ipk):
+              files=read_tar(ipk.read_bytes())
+              require(set(files)=={'control.tar.gz','data.tar.gz','debian-binary'} and files['debian-binary'].strip()==b'2.0',
+                      'Unexpected IPK layout '+str(ipk))
+              raw=read_tar(files['control.tar.gz'])
+              control=email.parser.BytesParser().parsebytes(raw['control'])
+              return control,raw,read_tar(files['data.tar.gz'],True)
+
+          def inspect_candidate(name,c,raw,data):
+              require(all(len(c.get_all(k,[]))==1 for k in ('Package','Version','Architecture','Depends')),
+                      'Missing or duplicate control fields')
+              require(c['Package']==name and (c['Version'],c['Architecture'])==TARGET[name],'Package identity mismatch '+str(c))
+              deps=[s.strip() for s in c['Depends'].split(',')]
+              require(sorted(deps)==sorted(DEPENDS[name]),'Unexpected dependencies '+str(deps))
+              require(not any(c.get(k) for k in ('Conflicts','Replaces','Provides','Pre-Depends','Breaks','Alternatives','Require-User','Essential')),
+                      'Unexpected package relationship')
+              require(set(raw)<={'control','postinst','prerm','conffiles','files-sha256sum'},'Unknown maintainer files '+str(list(raw)))
+              require(raw.get('conffiles',b'').splitlines()==([b'/etc/config/zerotier'] if name==U else []),'Wrong conffiles')
+              for k,h in HOOKS.items():
+                  require(digest(raw[k])==h,'Unrecognized lifecycle script '+k)
+              for k,b in raw.items():
+                  (OUT/(name+'.'+k+'.txt')).write_bytes(b)
+              require(set(data)==set(PAIR[name]),'Unexpected payload '+str(sorted(data)))
+              for k,source in PAIR[name].items():
+                  if isinstance(source,Path):
+                      require(data[k]==source.read_bytes(),'Changed component '+k)
+                  elif source is None:
+                      require(isinstance(data[k],bytes),'Missing executable')
+                  else:
+                      require(data[k]==source,'Unexpected link '+k)
+              if name==U:
+                  init=data['etc/init.d/zerotier'].decode()
+                  require(not any(x in init for x in ('fw4','iptables','nft ','uci ','/etc/config/','/tmp/.uci','idtool','rm -rf')),
+                          'Unexpected startup side effect')
+                  require(data['etc/config/zerotier']==b"config zerotier 'sample_config'\n\toption enabled '0'\n",
+                          'Unsafe fallback conffile')
+              with (OUT/(name+'.files.txt')).open('w') as fp:
+                  for k,b in sorted(data.items()):
+                      print((digest(b) if isinstance(b,bytes) else 'link -> '+b)+'  /'+k,file=fp)
+              print('Check package OK',name,c['Version'],c['Architecture'],c['Depends'],flush=True)
+
+          def elf(name,path):
+              # sstrip can remove section tables. Validate ELF32 via program headers, like a loader.
+              blob=path.read_bytes()
+              require(blob[:7]==b'\x7fELF\x01\x01\x01' and len(blob)>=52,'Expected little-endian ELF32')
+              kind,machine,ver,entry,phoff,_,flags,ehsize,entsize,count=struct.unpack_from('<HHIIIIIHHH',blob,16)
+              require(machine==40 and ver==1 and kind in {2,3},'Not ARM executable/module')
+              require(flags & 0xff000600 == 0x05000400,'Expected ARM EABI5 hard-float')
+              require(ehsize==52 and entsize==32 and count and phoff+count*32<=len(blob),'Invalid program headers')
+              segs=[struct.unpack_from('<8I',blob,phoff+32*i) for i in range(count)]
+              def segment(t):
+                  match=[p for p in segs if p[0]==t]
+                  require(len(match)==1,'Expected exactly one segment of type '+str(t))
+                  _,off,_,_,size,_,_,_=match[0]
+                  require(size and off+size<=len(blob),'Truncated segment')
+                  return blob[off:off+size]
+              require(segment(3)==LOADER.encode()+b'\0','Wrong musl interpreter')
+              dynamic=segment(2)
+              tags=[]
+              for tag,val in struct.iter_unpack('<II',dynamic):
+                  if not tag: break
+                  require(tag not in (15,29),'RPATH/RUNPATH not allowed')
+                  tags.append((tag,val))
+              else: raise RuntimeError('Unterminated dynamic table')
+              addr=dict(tags)[5]
+              size=dict(tags)[10]
+              starts=[p[1]+addr-p[2] for p in segs if p[0]==1 and p[2]<=addr and addr+size<=p[2]+p[4]]
+              require(len(starts)==1 and starts[0]+size<=len(blob),'Invalid dynamic string table')
+              strings=blob[starts[0]:starts[0]+size]
+              needed={strings[idx:strings.index(0,idx)].decode('ascii') for t,idx in tags if t==1}
+              require(needed and needed<=ABI,'Unexpected ELF libraries: '+str(needed-ABI))
+              require(ABI-{'libatomic.so.1'} <= needed,'Missing expected client libraries '+str(needed))
+              info=['ELF32 little-endian ARM EABI5 hard-float', 'Flags: '+hex(flags)]
+              info.append('Interpreter: '+LOADER)
+              (OUT/(name+'.elf.txt')).write_text('\n'.join(info+['NEEDED '+lib for lib in sorted(needed)])+'\n')
+              print(name,sorted(needed),flush=True)
+
+          def put(path,data,mode=0o644):
+              require(isinstance(data,bytes),'Missing regular file: '+str(path))
+              path.parent.mkdir(parents=True,exist_ok=True)
+              path.write_bytes(data)
+              path.chmod(mode)
+
+          def rootfs(root):
+              # Use actual dependency IPKs generated by the frozen tree, not runner libraries.
+              all_libs={}
+              with (OUT/'test-libraries.txt').open('w') as log:
+                  for expected,version in BASELINE.items():
+                      c,_,d=inspect(package(expected))
+                      n,v=c['Package'],c['Version']
+                      print(n,v,c['Architecture'],file=log,flush=True)
+                      require((n,v,c['Architecture'])==(expected,version,ARCH),
+                              'WRT32X library mismatch '+str((n,v,c['Architecture']))+' expected '+expected+' '+version)
+                      for k,b in d.items():
+                          if Path(k).parent.as_posix() in ('lib','usr/lib'): all_libs[Path(k).name]=b
+              for lib in sorted(ABI):
+                  obj=all_libs.get(lib)
+                  for _ in range(6):
+                      if not isinstance(obj,str): break
+                      obj=all_libs.get(Path(obj).name)
+                  put(root/'lib'/lib,obj,0o755)
+              (root/LOADER.lstrip('/')).symlink_to('libc.so')
+
+          def main():
+              with tempfile.TemporaryDirectory(dir=HOME) as temp:
+                  root=Path(temp)
+                  for n,(v,a) in TARGET.items():
+                      ipk=package(n)
+                      require(ipk.name==n+'_'+v+'_'+a+'.ipk','Unexpected IPK filename '+str(ipk))
+                      c,raw,data=inspect(ipk)
+                      inspect_candidate(n,c,raw,data)
+                      if n==U:
+                          exe=root/'zerotier-one'
+                          put(exe,data[BIN],0o755)
+                          elf(n,exe)
+                  rootfs(root)
+                  for alias in ['zerotier-one','zerotier-cli']:
+                      f=root/alias
+                      if alias!='zerotier-one': f.symlink_to('zerotier-one')
+                      ver=subprocess.check_output(['qemu-arm','-cpu','cortex-a9','-L',str(root),
+                                  '-E','LD_LIBRARY_PATH='+str(root/'lib'),str(f),'-v'],cwd=root,timeout=40,text=True)
+                      require(ver.strip()=='1.16.2','ARM version check failed '+alias+' '+ver)
+                      print('Guest version OK',alias,ver.strip(),flush=True)
+              pending=HOME/'pending'
+              pending.mkdir()
+              with (pending/'SHA256SUMS').open('w') as sums:
+                  for n in TARGET:
+                      ipk=package(n)
+                      shutil.copyfile(ipk,pending/ipk.name)
+                      print(digest(ipk.read_bytes())+'  '+ipk.name,file=sums)
+              (pending/'README.txt').write_text("""WRT32X r7848-c919ada1c only. Upgrade candidates, not an installer.
+          Before installation use a local LAN session, back up the live identity and config privately,
+          and check the offline opkg --noaction plan for exactly two upgrades including language-pack compatibility.
+          Require one enabled client with an existing UCI secret matching the running identity, no custom config_path,
+          one enabled network.id equal to the current join and live network, and matching managed route flags.
+          Legacy join is retained for rollback and ignored by this build. Firewall management stays with OpenWrt.
+          Protect staged DHCP and verify all configs, identity, boot service, device, IP, routes and both peers after upgrade.
+          Expect a brief ZeroTier interruption. Require a verified rollback path. No direct unattended installation.
+          """)
+              pending.rename(HOME/'candidates')
+
+          if __name__=='__main__': main()
+          WRT_CHECK_PY
+          python3 -m py_compile check.py
+
+      - name: Build with the R26.05.20 tree and run isolated ARMv7 hard-float checks
+        run: |
+          set -Eeuo pipefail
+          cd /home/builder
+          runuser -u builder -- env -i HOME=/home/builder USER=builder LOGNAME=builder \
+            LC_ALL=C TZ=UTC PATH=/usr/local/bin:/usr/bin:/bin \
+            /bin/bash /home/builder/build.sh 2>&1 | \
+            awk 'NR < 35 || NR % 300 == 0 || /^(make |Resolve |Check |Set target |Retrying |Fixture |LuCI |Guest |Passed |Failure |Traceback|RuntimeError|fatal:)|[Ee]rror[: ]/ { print substr($0,1,700); fflush() }'
+
+      - name: Gather diagnostics and stage verified candidates
+        if: always()
+        run: |
+          set -Eeuo pipefail
+          mkdir -p diagnostics
+          cd /home/builder || exit 1
+          if test -f build.log; then tail -c 2500000 build.log > "$GITHUB_WORKSPACE/diagnostics/build-tail.log"; fi
+          if test -d checks; then
+            find checks -maxdepth 1 -type f -size -3M -exec cp -- {} "$GITHUB_WORKSPACE/diagnostics/" \;
+          fi
+          if test -f checks/last-step.txt; then
+            cat checks/last-step.txt >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if test -d candidates; then
+            cd candidates
+            sha256sum -c SHA256SUMS
+            mkdir "$GITHUB_WORKSPACE/verified"
+            cp -- zerotier_*.ipk luci-app-zerotier_*.ipk SHA256SUMS README.txt "$GITHUB_WORKSPACE/verified/"
+            echo 'WRT32X r7848-c919ada1c only. Check the offline opkg plan, active network row and recovery path before installation.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Save build diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: WRT32X-ZeroTier-diagnostics
+          path: diagnostics/
+          retention-days: 10
+          if-no-files-found: warn
+
+      - name: Save the two candidate IPKs only after all checks passed
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: WRT32X-ZeroTier-candidates
+          path: verified/
+          retention-days: 10
+          if-no-files-found: error
